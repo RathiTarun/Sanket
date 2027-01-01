@@ -9,6 +9,7 @@ import logging
 import random
 import string
 import sys
+import time
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -58,7 +59,13 @@ def parse_class_list(raw: str | Sequence[str] | None) -> list[str]:
             items.extend(part.strip() for part in str(entry).split(",") if part.strip())
     if not items:
         raise ValueError("Class list cannot be empty")
-    return items
+    expanded: list[str] = []
+    for item in items:
+        if item.upper() == "A-Z":
+            expanded.extend(DEFAULT_ALPHABET_CLASSES)
+        else:
+            expanded.append(item)
+    return expanded
 
 
 def normalize_single_hand(hand_pts_px: np.ndarray, eps: float = 1e-6) -> np.ndarray:
@@ -435,7 +442,9 @@ def extract_alphabet(
         return feat, hd_label, hd_score, None
 
     try:
-        for cls in ordered_classes:
+        t_start = time.monotonic()
+        total_classes = len(ordered_classes)
+        for cls_idx, cls in enumerate(ordered_classes, start=1):
             paths = sampled[cls]
             detections, tried = collect_class_samples(
                 paths,
@@ -459,6 +468,14 @@ def extract_alphabet(
 
             found = len(detections)
             rate = (found / tried) if tried > 0 else 0.0
+            elapsed = time.monotonic() - t_start
+            avg_per_cls = elapsed / cls_idx
+            eta_s = avg_per_cls * (total_classes - cls_idx)
+            print(
+                f"[{cls_idx:2d}/{total_classes}] {cls}: found {found}/{tried} "
+                f"({rate * 100:.1f}%) | elapsed {elapsed / 60:.1f}m | ETA {eta_s / 60:.1f}m",
+                flush=True,
+            )
             other_cnt = sum(
                 cnt for lbl, cnt in hd_counter.items() if lbl not in ("Left", "Right")
             )

@@ -4,6 +4,7 @@ mp_models/
 models/
 logs/
 reports/
+archive/
 .venv/
 
 # Binary datasets, weights, models, and videos

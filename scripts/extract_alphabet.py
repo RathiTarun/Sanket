@@ -1,7 +1,11 @@
 """CLI entrypoint for extracting ASL Alphabet single-hand landmarks."""
 
 import argparse
+import os
 from pathlib import Path
+
+os.environ.setdefault("GLOG_minloglevel", "2")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 from sanket.alphabet import extract_alphabet, parse_class_list
 from sanket.config import (

@@ -23,6 +23,7 @@ from sanket.alphabet import (
     parse_class_list,
 )
 from sanket.config import (
+    ASL_ALPHABET_TRAIN_DIR,
     DEFAULT_DET_CONFIDENCE,
     HAND_FEATURE_DIM,
     HAND_MODEL_FILE,
@@ -81,7 +82,109 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=MP_MODELS_DIR,
         help="Directory containing hand_landmarker.task (default: mp_models).",
     )
+    parser.add_argument(
+        "--ref-dir",
+        type=Path,
+        default=ASL_ALPHABET_TRAIN_DIR,
+        help="Folder with reference class subfolders (e.g. asl_alphabet_train) shown beside webcam.",
+    )
+    parser.add_argument(
+        "--no-ref",
+        action="store_true",
+        help="Hide the reference hand image panel.",
+    )
     return parser.parse_args(argv)
+
+
+def list_reference_images(ref_dir: Path | None, cls: str, *, limit: int = 20) -> list[Path]:
+    """Return sorted sample image paths for `cls` from `ref_dir` (empty if missing)."""
+    if ref_dir is None:
+        return []
+    cls_dir = Path(ref_dir) / cls
+    if not cls_dir.is_dir():
+        return []
+    exts = {".jpg", ".jpeg", ".png"}
+    imgs = sorted(p for p in cls_dir.iterdir() if p.is_file() and p.suffix.lower() in exts)
+    if len(imgs) <= limit:
+        return imgs
+    # Spread picks evenly across the folder instead of only the first 20 near-duplicate frames.
+    idxs = np.linspace(0, len(imgs) - 1, num=limit, dtype=int)
+    return [imgs[int(i)] for i in idxs]
+
+
+def _build_reference_panel(
+    ref_img_bgr: np.ndarray | None,
+    ref_name: str,
+    cls: str,
+    panel_h: int,
+    panel_w: int = 340,
+) -> np.ndarray:
+    """Build a dark side panel showing the target letter and its Kaggle reference image."""
+    import cv2
+
+    panel = np.full((panel_h, panel_w, 3), (33, 19, 12), dtype=np.uint8)
+    cv2.putText(
+        panel,
+        f"SIGN: {cls}",
+        (20, 42),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.1,
+        (200, 219, 79),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        panel,
+        "Copy this hand shape",
+        (20, 68),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (218, 198, 192),
+        1,
+        cv2.LINE_AA,
+    )
+
+    box_size = min(panel_w - 40, panel_h - 150)
+    x0 = (panel_w - box_size) // 2
+    y0 = 86
+    if ref_img_bgr is not None:
+        resized = cv2.resize(ref_img_bgr, (box_size, box_size), interpolation=cv2.INTER_AREA)
+        panel[y0 : y0 + box_size, x0 : x0 + box_size] = resized
+        cv2.rectangle(panel, (x0, y0), (x0 + box_size, y0 + box_size), (200, 219, 79), 2)
+        cv2.putText(
+            panel,
+            f"Ref: {ref_name}",
+            (20, y0 + box_size + 26),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (200, 200, 200),
+            1,
+            cv2.LINE_AA,
+        )
+    else:
+        cv2.rectangle(panel, (x0, y0), (x0 + box_size, y0 + box_size), (80, 80, 90), 2)
+        cv2.putText(
+            panel,
+            "No reference image",
+            (x0 + 48, y0 + box_size // 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (180, 180, 190),
+            1,
+            cv2.LINE_AA,
+        )
+
+    cv2.putText(
+        panel,
+        "r: next sample image",
+        (20, panel_h - 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (95, 185, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return panel
 
 
 def _draw_mirrored_landmarks(preview: np.ndarray, pts_px: np.ndarray | None) -> None:
@@ -164,23 +267,47 @@ def _draw_hud(
     )
 
     counts = session.counts_by_class()
-    y_pos = 126
-    for cls in session.classes:
-        cnt = counts[cls]
-        is_cur = cls == session.current_class
-        color = (0, 255, 255) if is_cur else ((0, 255, 0) if cnt >= session.target else (220, 220, 220))
-        prefix = "> " if is_cur else "  "
-        cv2.putText(
-            preview,
-            f"{prefix}{cls:<5} {cnt:3d}/{session.target}",
-            (10, y_pos),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
-        y_pos += 20
+    n_classes = len(session.classes)
+    if n_classes <= 14:
+        y_pos = 126
+        for cls in session.classes:
+            cnt = counts[cls]
+            is_cur = cls == session.current_class
+            color = (0, 255, 255) if is_cur else ((0, 255, 0) if cnt >= session.target else (220, 220, 220))
+            prefix = "> " if is_cur else "  "
+            cv2.putText(
+                preview,
+                f"{prefix}{cls:<5} {cnt:3d}/{session.target}",
+                (10, y_pos),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+            y_pos += 20
+    else:
+        # Compact 2-column layout so all 26 A-Z letters fit cleanly inside 480px height.
+        half = (n_classes + 1) // 2
+        for idx, cls in enumerate(session.classes):
+            col = 0 if idx < half else 1
+            row = idx if col == 0 else idx - half
+            x_pos = 8 + col * 100
+            y_pos = 126 + row * 22
+            cnt = counts[cls]
+            is_cur = cls == session.current_class
+            color = (0, 255, 255) if is_cur else ((0, 255, 0) if cnt >= session.target else (220, 220, 220))
+            prefix = ">" if is_cur else " "
+            cv2.putText(
+                preview,
+                f"{prefix}{cls:<2}{cnt:3d}/{session.target}",
+                (x_pos, y_pos),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
 
     if countdown_remaining is not None:
         digit = str(int(np.ceil(countdown_remaining)))
@@ -212,10 +339,10 @@ def _draw_hud(
 
     cv2.putText(
         preview,
-        "n/p: class | SPACE: rec/stop | u: undo burst | q: quit & save",
+        "n/p: class | r: next ref | SPACE: rec/stop | u: undo | q: quit & save",
         (10, h - 12),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
+        0.44,
         (255, 255, 255),
         1,
         cv2.LINE_AA,
@@ -278,6 +405,23 @@ def main(argv: list[str] | None = None) -> int:
     status_msg = ""
     status_until = 0.0
     window_name = "Sanket Letter Recorder"
+    ref_dir = None if args.no_ref else args.ref_dir
+    ref_cache: dict[str, list[Path]] = {
+        cls: list_reference_images(ref_dir, cls) for cls in classes
+    }
+    ref_idx: dict[str, int] = {cls: 0 for cls in classes}
+    ref_img_cache: dict[Path, np.ndarray | None] = {}
+
+    def _get_ref_panel(cls: str, panel_h: int) -> np.ndarray | None:
+        if ref_dir is None:
+            return None
+        paths = ref_cache.get(cls, [])
+        if not paths:
+            return _build_reference_panel(None, "", cls, panel_h)
+        p = paths[ref_idx[cls] % len(paths)]
+        if p not in ref_img_cache:
+            ref_img_cache[p] = cv2.imread(str(p))
+        return _build_reference_panel(ref_img_cache[p], p.name, cls, panel_h)
 
     try:
         while True:
@@ -330,7 +474,9 @@ def main(argv: list[str] | None = None) -> int:
                 countdown_remaining=countdown_rem,
                 status_msg=active_msg,
             )
-            cv2.imshow(window_name, preview)
+            ref_panel = _get_ref_panel(session.current_class, preview.shape[0])
+            display = np.hstack([preview, ref_panel]) if ref_panel is not None else preview
+            cv2.imshow(window_name, display)
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
@@ -345,6 +491,10 @@ def main(argv: list[str] | None = None) -> int:
                 if session.stop_burst():
                     _persist_session(session, session_path, feature_spec)
                 session.prev_class()
+            elif key == ord("r"):
+                cur = session.current_class
+                if ref_cache.get(cur):
+                    ref_idx[cur] = (ref_idx[cur] + 1) % len(ref_cache[cur])
             elif key == ord(" "):
                 prev_mode = session.mode
                 new_mode = session.toggle_recording(now)

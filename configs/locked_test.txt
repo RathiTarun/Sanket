@@ -1,4 +1,4 @@
 # Locked test session filenames (one per line, relative to data/own_letters/).
 # Files listed here are NEVER used for training by scripts/train_letters.py.
 # Add sessions using: python scripts/lock_session.py <session_file>
-ATHARVA_20261230_094605.npz
+# Archived on 2027-01-01 before full A-Z retrain: ATHARVA_20261230_094605.npz

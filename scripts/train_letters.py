@@ -103,6 +103,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Train/evaluate only experiment B (own sessions only), skipping public dataset.",
     )
     parser.add_argument(
+        "--dataset-only",
+        action="store_true",
+        help="Train/evaluate only experiment A (public dataset only, no own sessions needed).",
+    )
+    parser.add_argument(
         "--mirror-aug",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -335,32 +340,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.hard_repeat < 1:
         raise ValueError("--hard-repeat must be >= 1")
 
+    if args.own_only and args.dataset_only:
+        raise ValueError("Cannot pass both --own-only and --dataset-only.")
+
     locked_names = load_locked_test_names(args.locked_list)
-    own_train_files = _expand_train_globs_excluding_locked(
-        args.own_train, locked_names, label="--own-train"
-    )
-    if not own_train_files:
-        raise FileNotFoundError(f"No training session files matched --own-train: {args.own_train}")
-
-    hard_files: list[Path] = []
-    if args.hard_sessions:
-        hard_files = _expand_train_globs_excluding_locked(
-            args.hard_sessions, locked_names, label="--hard-sessions"
+    if args.dataset_only:
+        own_train_files = []
+        hard_files = []
+        explicit_test_files = []
+        locked_paths = []
+        own_test_files = []
+    else:
+        own_train_files = _expand_train_globs_excluding_locked(
+            args.own_train, locked_names, label="--own-train"
         )
-        print(f"Hard-example sessions ({len(hard_files)}, repeat={args.hard_repeat}): {[p.name for p in hard_files]}")
+        if not own_train_files:
+            raise FileNotFoundError(f"No training session files matched --own-train: {args.own_train}")
 
-    explicit_test_files = _expand_globs(args.own_test) if args.own_test else []
-    if args.own_test and not explicit_test_files:
-        raise FileNotFoundError(f"No session files matched --own-test: {args.own_test}")
-    locked_paths = _resolve_locked_paths(locked_names)
-    own_test_files = sorted(set(explicit_test_files) | set(locked_paths))
-    overlap = set(own_train_files + hard_files) & set(own_test_files)
-    if overlap:
-        raise ValueError(f"Files appear in both training and test: {sorted(overlap)}")
+        hard_files = []
+        if args.hard_sessions:
+            hard_files = _expand_train_globs_excluding_locked(
+                args.hard_sessions, locked_names, label="--hard-sessions"
+            )
+            print(f"Hard-example sessions ({len(hard_files)}, repeat={args.hard_repeat}): {[p.name for p in hard_files]}")
+
+        explicit_test_files = _expand_globs(args.own_test) if args.own_test else []
+        if args.own_test and not explicit_test_files:
+            raise FileNotFoundError(f"No session files matched --own-test: {args.own_test}")
+        locked_paths = _resolve_locked_paths(locked_names)
+        own_test_files = sorted(set(explicit_test_files) | set(locked_paths))
+        overlap = set(own_train_files + hard_files) & set(own_test_files)
+        if overlap:
+            raise ValueError(f"Files appear in both training and test: {sorted(overlap)}")
 
     # Build label map (closed --classes if given, otherwise union of all classes)
     requested_classes = _parse_classes(args.classes)
-    own_tr_meta = load_own_sessions(own_train_files + hard_files)
+    own_tr_meta = load_own_sessions(own_train_files + hard_files) if (own_train_files or hard_files) else {"class_names": []}
     own_te_meta = load_own_sessions(own_test_files) if own_test_files else {"class_names": []}
     if args.own_only:
         ds_meta: dict[str, Any] = {"class_names": [], "feature_spec": {}}
@@ -431,6 +446,74 @@ def main(argv: list[str] | None = None) -> int:
                 specs,
             )
         return np.concatenate(Xs, axis=0), np.concatenate(ys, axis=0), np.concatenate(tss, axis=0), specs
+
+    if args.dataset_only:
+        if len(y_ds_tr) == 0:
+            raise ValueError(f"No samples found in dataset {args.dataset} for classes {sorted(label_to_id)}")
+        X_tr, y_tr = _apply_mirror_aug(X_ds_tr, y_ds_tr, args.mirror_aug)
+        clf = LetterClassifier(
+            model_type=args.model,
+            feature_variant=args.feature,
+            seed=args.seed,
+            labels=label_to_id,
+        )
+        clf.fit(X_tr, y_tr)
+        ev_raw = _evaluate_split(clf, X_ds_te, y_ds_te, id_to_label, demo_ids)
+        ev_mir = _evaluate_split(clf, mirror_features(X_ds_te), y_ds_te, id_to_label, demo_ids)
+        print(
+            f"\n=== A_dataset_only — ds_raw (acc={ev_raw['overall_acc']:.4f}, "
+            f"ms/sample={ev_raw['mean_pred_ms']:.4f}) ==="
+        )
+        print(f"ds_mirrored acc={ev_mir['overall_acc']:.4f}")
+        print(ev_raw["report_text"])
+        print("Top 10 confusions (true -> predicted):")
+        if ev_raw["top_confusions"]:
+            for c in ev_raw["top_confusions"]:
+                print(f"  {c['true']} -> {c['pred']}: {c['count']}")
+        else:
+            print("  (none)")
+        feature_spec_ds: dict[str, Any] = {
+            "feature_dim": 63,
+            "feature_variant": args.feature,
+            "normalization": ds_spec.get("normalization", ""),
+            "mediapipe_version": ds_spec.get("mediapipe_version", ""),
+            "dataset_det_confidence": ds_spec.get("det_confidence"),
+            "dataset_pres_confidence": ds_spec.get("pres_confidence"),
+            "mirror_aug": bool(args.mirror_aug),
+            "model_type": args.model,
+            "dataset_only": True,
+            "seed": int(args.seed),
+            "classes": sorted(label_to_id.keys()),
+            "best_experiment": "A_dataset_only",
+            "demo_classes": list(OWN_LETTER_CLASSES),
+        }
+        clf.save(args.out, labels=label_to_id, feature_spec=feature_spec_ds)
+        cm_ids = sorted(set(y_ds_te.tolist()) | set(ev_raw["y_pred"].tolist()))
+        cm_names = [id_to_label[i] for i in cm_ids]
+        pd.DataFrame(
+            confusion_matrix(y_ds_te, ev_raw["y_pred"], labels=cm_ids),
+            index=cm_names,
+            columns=cm_names,
+        ).to_csv(args.out / "confusion_matrix.csv")
+        with (args.out / "metrics.json").open("w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "best_experiment": "A_dataset_only",
+                    "model_type": args.model,
+                    "feature_variant": args.feature,
+                    "mirror_aug": bool(args.mirror_aug),
+                    "seed": int(args.seed),
+                    "optimistic_warnings": {
+                        "dataset_split": "single signer, plain background, near-duplicate images",
+                    },
+                    "ds_raw": {k: v for k, v in ev_raw.items() if k not in ("y_pred", "report_text")},
+                    "ds_mirrored": {k: v for k, v in ev_mir.items() if k not in ("y_pred", "report_text")},
+                },
+                fh,
+                indent=2,
+            )
+        print(f"Saved dataset-only model & reports to {args.out}")
+        return 0
 
     X_own_all, y_own_all, ts_own_all, own_specs = _load_filtered_own(own_train_files)
     X_hard_raw, y_hard_raw, _ts_hard, _hard_specs = (
