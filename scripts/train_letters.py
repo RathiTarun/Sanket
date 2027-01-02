@@ -138,9 +138,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _parse_classes(raw: list[str] | None) -> list[str] | None:
     if raw is None:
         return None
+    import string
+
     items: list[str] = []
     for entry in raw:
-        items.extend(part.strip() for part in str(entry).split(",") if part.strip())
+        for part in str(entry).split(","):
+            p = part.strip()
+            if not p:
+                continue
+            if p.upper() == "A-Z":
+                items.extend(string.ascii_uppercase)
+            else:
+                items.append(p)
     return items or None
 
 
